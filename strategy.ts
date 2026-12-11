@@ -39,9 +39,13 @@ export interface Params {
   /** Recent-flow window (slots) and minimum net inflow in it. */
   flowWindow: number;
   flowMin: number;
-  /** Distinct buyers on the tape, and the sell/buy SOL ceiling. */
+  /** Distinct buyers on the tape, and the sell/buy SOL band (organic flow sits inside it). */
   minBuyers: number;
+  minSellRatio: number;
   maxSellRatio: number;
+  /** Once the reserve passes entryRq * confirmMult the ride is a confirmed runner:
+   * the fade and shock exits stand down and only the wide exits remain. */
+  confirmMult: number;
   /** Skip curves whose creator has sold. */
   skipDevSold: boolean;
   /** Largest total buy for one ride (SOL), and the reserve step per add. */
@@ -67,20 +71,22 @@ export interface Params {
 }
 
 export const DEFAULT_PARAMS: Params = {
-  rqMin: 25,
+  rqMin: 20,
   rqMax: 60,
   maxAgeEntry: 60,
   flowWindow: 30,
   flowMin: 3,
   minBuyers: 15,
+  minSellRatio: 0.15,
   maxSellRatio: 0.85,
+  confirmMult: 1.4,
   skipDevSold: true,
-  totalMax: 2.5,
-  addStep: 1.25,
+  totalMax: 5,
+  addStep: 1.08,
   stopLoss: 0.35,
   rqCollapseShare: 0.7,
   fadeWindow: 50,
-  fadeNet: -2,
+  fadeNet: -1,
   bigSellExit: 3,
   staleSlots: 600,
   maxHold: 3000,
@@ -119,6 +125,7 @@ interface Ride {
   leaving: boolean;
   filled: boolean;
   lastProgress: number;
+  confirmed: boolean;
 }
 
 export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
@@ -214,13 +221,14 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         const cost = Number(holding.cost_lamports) / LAMPORTS;
         if (value > ride.peakValue) ride.peakValue = value;
         if (rqSol > ride.lastAddRq) ride.lastProgress = now;
+        if (rqSol >= ride.entryRq * p.confirmMult) ride.confirmed = true;
         if (pendingSell.has(mint) || orders.length >= orderCap) continue;
         const tape = tapeFor(mint);
         let leave = ride.leaving;
         if (!leave && cost > 0 && value < cost * (1 - p.stopLoss)) leave = true;
         if (!leave && rqSol < ride.entryRq * p.rqCollapseShare) leave = true;
-        if (!leave && netFlow(tape, now, p.fadeWindow) < p.fadeNet) leave = true;
-        if (!leave && shockSell.has(mint)) leave = true;
+        if (!leave && !ride.confirmed && netFlow(tape, now, p.fadeWindow) < p.fadeNet) leave = true;
+        if (!leave && !ride.confirmed && shockSell.has(mint)) leave = true;
         if (!leave && now - ride.lastProgress > p.staleSlots && rqSol <= ride.lastAddRq) leave = true;
         if (!leave && now - ride.opened > p.maxHold) leave = true;
         if (!leave && cost > 0 && ride.peakValue >= cost * (1 + p.trailArmGain) && value < ride.peakValue * (1 - p.trailGiveback)) leave = true;
@@ -256,10 +264,11 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         const curve = state.curves.get(mint);
         if (curve === undefined || curve.complete || pendingCount.has(mint)) continue;
         const tape = tapes.get(mint)!;
-        if (tape.completed || tape.ridden || probes.has(mint)) continue;
+        if (tape.completed || probes.has(mint)) continue;
         const rqSol = Number(curve.real_quote_reserves) / LAMPORTS;
         const ride = rides.get(mint);
         if (ride === undefined) {
+          if (tape.ridden) continue;
           if (rides.size >= state.hello.caps.max_open_positions) continue;
           if (state.committedPositionCount() >= state.hello.caps.max_open_positions) continue;
           if (tape.created === null || now - tape.created > p.maxAgeEntry) continue;
@@ -277,7 +286,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
             }
           }
           if (buyers.size < p.minBuyers) continue;
-          if (buySol > 0 && sellSol / buySol > p.maxSellRatio) continue;
+          if (buySol > 0 && (sellSol / buySol > p.maxSellRatio || sellSol / buySol < p.minSellRatio)) continue;
           if (netFlow(tape, now, p.flowWindow) < p.flowMin) continue;
           const capSol = Math.floor(Number(state.maxBuyLamports(mint))) / LAMPORTS;
           let amount = Math.min(capSol * 0.98, p.totalMax);
@@ -285,7 +294,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
           if (amount < 0.01) continue;
           orders.push({ side: 'buy', mint, quote_lamports: BigInt(Math.floor(amount * LAMPORTS)), max_slippage_bps: 10_000 });
           freeSol -= amount + txSol;
-          rides.set(mint, { opened: now, spent: amount, entryRq: rqSol, lastAddRq: rqSol, peakValue: 0, leaving: false, filled: false, lastProgress: now });
+          rides.set(mint, { opened: now, spent: amount, entryRq: rqSol, lastAddRq: rqSol, peakValue: 0, leaving: false, filled: false, lastProgress: now, confirmed: false });
           tape.ridden = true;
         } else {
           if (ride.leaving || !ride.filled) continue;
