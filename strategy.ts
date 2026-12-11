@@ -51,6 +51,13 @@ export interface Params {
   /** Largest total buy for one ride (SOL), and the reserve step per add. */
   totalMax: number;
   addStep: number;
+  /** Second door for slower organic curves: older than the young door, but
+   * already carrying many trades and buyers at a higher reserve. */
+  laneBMinRq: number;
+  laneBMaxAge: number;
+  laneBMinBuyers: number;
+  laneBMinTrades: number;
+  laneBTotalMax: number;
   /** Exit fractions: value stop, reserve collapse share of a peak. */
   stopLoss: number;
   rqCollapseShare: number;
@@ -83,6 +90,11 @@ export const DEFAULT_PARAMS: Params = {
   skipDevSold: true,
   totalMax: 5,
   addStep: 1.08,
+  laneBMinRq: 35,
+  laneBMaxAge: 600,
+  laneBMinBuyers: 60,
+  laneBMinTrades: 80,
+  laneBTotalMax: 3,
   stopLoss: 0.35,
   rqCollapseShare: 0.7,
   fadeWindow: 50,
@@ -126,6 +138,8 @@ interface Ride {
   filled: boolean;
   lastProgress: number;
   confirmed: boolean;
+  /** Total SOL this ride may deploy (lane-dependent). */
+  cap: number;
 }
 
 export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
@@ -271,9 +285,8 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
           if (tape.ridden) continue;
           if (rides.size >= state.hello.caps.max_open_positions) continue;
           if (state.committedPositionCount() >= state.hello.caps.max_open_positions) continue;
-          if (tape.created === null || now - tape.created > p.maxAgeEntry) continue;
-          if (rqSol < p.rqMin || rqSol > p.rqMax) continue;
-          if (p.skipDevSold && tape.devSold) continue;
+          if (tape.created === null) continue;
+          const age = now - tape.created;
           let buySol = 0;
           let sellSol = 0;
           const buyers = new Set<string>();
@@ -285,25 +298,30 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
               sellSol += tr.sol;
             }
           }
-          if (buyers.size < p.minBuyers) continue;
-          if (buySol > 0 && (sellSol / buySol > p.maxSellRatio || sellSol / buySol < p.minSellRatio)) continue;
+          const sellRatioOk = buySol <= 0 || (sellSol / buySol <= p.maxSellRatio && sellSol / buySol >= p.minSellRatio);
+          const laneYoung = age <= p.maxAgeEntry && rqSol >= p.rqMin && rqSol <= p.rqMax
+            && !(p.skipDevSold && tape.devSold) && buyers.size >= p.minBuyers && sellRatioOk;
+          const laneSlow = age > p.maxAgeEntry && age <= p.laneBMaxAge && rqSol >= p.laneBMinRq && rqSol <= p.rqMax + 10
+            && buyers.size >= p.laneBMinBuyers && tape.trades.length >= p.laneBMinTrades;
+          if (!laneYoung && !laneSlow) continue;
           if (netFlow(tape, now, p.flowWindow) < p.flowMin) continue;
+          const rideCap = laneYoung ? p.totalMax : p.laneBTotalMax;
           const capSol = Math.floor(Number(state.maxBuyLamports(mint))) / LAMPORTS;
-          let amount = Math.min(capSol * 0.98, p.totalMax);
+          let amount = Math.min(capSol * 0.98, rideCap);
           if (amount > freeSol - txSol) amount = freeSol - txSol;
           if (amount < 0.01) continue;
           orders.push({ side: 'buy', mint, quote_lamports: BigInt(Math.floor(amount * LAMPORTS)), max_slippage_bps: 10_000 });
           freeSol -= amount + txSol;
-          rides.set(mint, { opened: now, spent: amount, entryRq: rqSol, lastAddRq: rqSol, peakValue: 0, leaving: false, filled: false, lastProgress: now, confirmed: false });
+          rides.set(mint, { opened: now, spent: amount, entryRq: rqSol, lastAddRq: rqSol, peakValue: 0, leaving: false, filled: false, lastProgress: now, confirmed: false, cap: rideCap });
           tape.ridden = true;
         } else {
           if (ride.leaving || !ride.filled) continue;
-          if (ride.spent >= p.totalMax - 0.01) continue;
+          if (ride.spent >= ride.cap - 0.01) continue;
           if (rqSol < ride.lastAddRq * p.addStep) continue;
           if (rqSol > 82) continue;
           if (state.positions.get(mint) === undefined) continue;
           const capSol = Math.floor(Number(state.maxBuyLamports(mint))) / LAMPORTS;
-          let amount = Math.min(capSol * 0.98, p.totalMax - ride.spent);
+          let amount = Math.min(capSol * 0.98, ride.cap - ride.spent);
           if (amount > freeSol - txSol) amount = freeSol - txSol;
           if (amount < 0.01) continue;
           orders.push({ side: 'buy', mint, quote_lamports: BigInt(Math.floor(amount * LAMPORTS)), max_slippage_bps: 10_000 });
