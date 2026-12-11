@@ -51,6 +51,8 @@ export interface Params {
   /** Largest total buy for one ride (SOL), and the reserve step per add. */
   totalMax: number;
   addStep: number;
+  /** Reserve step per add once the ride is confirmed (0 = keep addStep). */
+  confirmAddStep: number;
   /** Second door for slower organic curves: older than the young door, but
    * already carrying many trades and buyers at a higher reserve. */
   laneBMinRq: number;
@@ -88,13 +90,14 @@ export const DEFAULT_PARAMS: Params = {
   maxSellRatio: 0.85,
   confirmMult: 1.4,
   skipDevSold: true,
-  totalMax: 8,
+  totalMax: 12,
   addStep: 1.05,
+  confirmAddStep: 1.02,
   laneBMinRq: 35,
   laneBMaxAge: 600,
   laneBMinBuyers: 60,
   laneBMinTrades: 80,
-  laneBTotalMax: 5,
+  laneBTotalMax: 8,
   stopLoss: 0.35,
   rqCollapseShare: 0.7,
   fadeWindow: 50,
@@ -317,7 +320,8 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         } else {
           if (ride.leaving || !ride.filled) continue;
           if (ride.spent >= ride.cap - 0.01) continue;
-          if (rqSol < ride.lastAddRq * p.addStep) continue;
+          const stepNow = ride.confirmed && p.confirmAddStep > 0 ? p.confirmAddStep : p.addStep;
+          if (rqSol < ride.lastAddRq * stepNow) continue;
           if (rqSol > 82) continue;
           if (state.positions.get(mint) === undefined) continue;
           const capSol = Math.floor(Number(state.maxBuyLamports(mint))) / LAMPORTS;
